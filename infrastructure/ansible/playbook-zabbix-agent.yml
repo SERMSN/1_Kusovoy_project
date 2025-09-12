@@ -1,0 +1,97 @@
+# playbook-zabbix-agent.yml
+---
+- name: Install and configure Zabbix agent
+  hosts: all
+  become: true
+  vars:
+    zabbix_server_ip: "{{ hostvars['zabbix_server']['ansible_host'] }}"
+    zabbix_version: "6.4"
+
+  tasks:
+    - name: Update apt cache
+      apt:
+        update_cache: yes
+
+    - name: Install dependencies
+      apt:
+        name:
+          - gnupg
+          - curl
+          - software-properties-common
+          - apt-transport-https
+        state: present
+
+    - name: Add Zabbix repository key
+      block:
+        - name: Try download Zabbix key from primary mirror
+          get_url:
+            url: "https://repo.zabbix.com/zabbix-official-repo.key"
+            dest: /tmp/zabbix-key.gpg
+            mode: '0644'
+          ignore_errors: yes
+          register: zabbix_key_download
+
+        - name: Try download Zabbix key from backup mirror
+          get_url:
+            url: "https://ftp.byfly.by/pub/zabbix/zabbix-official-repo.key"
+            dest: /tmp/zabbix-key.gpg
+            mode: '0644'
+          when: zabbix_key_download is failed
+          ignore_errors: yes
+          register: zabbix_key_download2
+
+        - name: Add Zabbix key manually if downloads failed
+          shell: |
+            curl -s https://repo.zabbix.com/zabbix-official-repo.key | gpg --dearmor -o /usr/share/keyrings/zabbix-archive-keyring.gpg
+          when: zabbix_key_download2 is failed
+          args:
+            creates: /usr/share/keyrings/zabbix-archive-keyring.gpg
+
+        - name: Add downloaded key to APT
+          apt_key:
+            file: /tmp/zabbix-key.gpg
+            state: present
+          when: zabbix_key_download is success or zabbix_key_download2 is success
+
+    - name: Add Zabbix repository
+      apt_repository:
+        repo: "deb https://repo.zabbix.com/zabbix/{{ zabbix_version }}/ubuntu {{ ansible_distribution_release }} main"
+        state: present
+        update_cache: yes
+
+    - name: Install Zabbix agent with fallback
+      block:
+        - name: Install Zabbix agent from repository
+          apt:
+            name: zabbix-agent
+            state: present
+
+      rescue:
+        - name: Install Zabbix agent from .deb package (fallback)
+          block:
+            - name: Download Zabbix agent .deb package
+              get_url:
+                url: "https://repo.zabbix.com/zabbix/{{ zabbix_version }}/ubuntu/pool/main/z/zabbix/zabbix-agent_{{ zabbix_version }}.0-1+ubuntu{{ ansible_distribution_version | replace('.', '') }}_amd64.deb"
+                dest: /tmp/zabbix-agent.deb
+
+            - name: Install Zabbix agent from .deb
+              apt:
+                deb: /tmp/zabbix-agent.deb
+
+    - name: Configure Zabbix agent
+      template:
+        src: templates/zabbix_agentd.conf.j2
+        dest: /etc/zabbix/zabbix_agentd.conf
+      notify: Restart zabbix-agent
+
+    - name: Enable and start Zabbix agent
+      service:
+        name: zabbix-agent
+        state: started
+        enabled: yes
+
+  handlers:
+    - name: Restart zabbix-agent
+      service:
+        name: zabbix-agent
+        state: restarted

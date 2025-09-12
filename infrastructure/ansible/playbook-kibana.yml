@@ -1,0 +1,105 @@
+# playbook-kibana.yml
+---
+- name: Install Kibana via Docker
+  hosts: kibana_server
+  become: true
+  vars:
+    kibana_version: "7.17.10"
+    elasticsearch_ip: "{{ hostvars['elasticsearch_server']['ansible_host'] }}"
+    kibana_data_dir: "/opt/kibana/data"
+
+  tasks:
+    - name: Check if Docker is already installed
+      command: docker --version
+      register: docker_check
+      ignore_errors: yes
+      changed_when: false
+
+    - name: Install Docker only if not present
+      apt:
+        name: docker.io
+        state: present
+        update_cache: yes
+      when: docker_check.rc != 0
+      ignore_errors: yes
+
+    - name: Install Docker Compose
+      apt:
+        name: docker-compose
+        state: present
+        update_cache: yes
+      ignore_errors: yes
+
+    - name: Ensure Docker is running
+      service:
+        name: docker
+        state: started
+        enabled: yes
+
+    - name: Add current user to docker group
+      user:
+        name: "{{ ansible_user }}"
+        groups: docker
+        append: yes
+
+    - name: Pull Kibana image
+      command: docker pull kibana:{{ kibana_version }}
+      ignore_errors: yes  # Исправлено
+
+    - name: Create directories for Kibana data
+      file:
+        path: "{{ kibana_data_dir }}"
+        state: directory
+        mode: '0755'
+        owner: "{{ ansible_user }}"
+        group: docker
+
+    - name: Create Docker Compose file for Kibana
+      copy:
+        content: |
+          version: '3.8'
+          services:
+            kibana:
+              image: kibana:{{ kibana_version }}
+              container_name: kibana
+              restart: unless-stopped
+              environment:
+                - ELASTICSEARCH_HOSTS=http://{{ elasticsearch_ip }}:9200
+                - SERVER_HOST=0.0.0.0
+              volumes:
+                - {{ kibana_data_dir }}:/usr/share/kibana/data
+              ports:
+                - "5601:5601"
+        dest: "/opt/kibana/docker-compose.yml"
+        owner: "{{ ansible_user }}"
+        group: docker
+        mode: '0644'
+
+    - name: Start Kibana container
+      command: docker-compose -f /opt/kibana/docker-compose.yml up -d
+      args:
+        chdir: /opt/kibana
+
+    - name: Wait for Kibana to be ready
+      wait_for:
+        port: 5601
+        host: "127.0.0.1"
+        delay: 30
+        timeout: 300
+        state: started
+
+    - name: Check Kibana container status
+      command: docker ps
+      register: kibana_status
+      changed_when: false
+
+    - name: Display Kibana status
+      debug:
+        var: kibana_status.stdout
+
+    - name: Display Kibana access information
+      debug:
+        msg: |
+          Kibana installation completed!
+          Web interface: http://{{ ansible_host }}:5601/
+          Connected to Elasticsearch: http://{{ elasticsearch_ip }}:9200

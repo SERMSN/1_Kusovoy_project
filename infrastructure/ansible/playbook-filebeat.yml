@@ -1,0 +1,43 @@
+# playbook-filebeat-yandex-fixed.yml
+---
+- name: Install Filebeat from Yandex mirror
+  hosts: all
+  become: true
+  vars:
+    elasticsearch_ip: "{{ hostvars['elasticsearch_server']['ansible_host'] }}"
+    filebeat_version: "8.11.1"
+
+  tasks:
+    - name: Download Filebeat from Yandex mirror (correct URL)
+      get_url:
+        url: "https://mirror.yandex.ru/mirrors/elastic/8/pool/main/f/filebeat/filebeat-{{ filebeat_version }}-amd64.deb"
+        dest: /tmp/filebeat.deb
+        timeout: 120
+
+    - name: Install Filebeat from .deb
+      apt:
+        deb: /tmp/filebeat.deb
+        install_recommends: no
+
+    - name: Configure Filebeat
+      template:
+        src: templates/filebeat.yml.j2
+        dest: /etc/filebeat/filebeat.yml
+      notify: Restart filebeat
+
+    - name: Enable and start Filebeat
+      service:
+        name: filebeat
+        state: started
+        enabled: yes
+
+    - name: Clean up package
+      file:
+        path: /tmp/filebeat.deb
+        state: absent
+
+  handlers:
+    - name: Restart filebeat
+      service:
+        name: filebeat
+        state: restarted

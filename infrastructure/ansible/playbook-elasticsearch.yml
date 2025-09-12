@@ -1,0 +1,115 @@
+# playbook-elasticsearch.yml
+---
+- name: Install Elasticsearch via Docker
+  hosts: elasticsearch_server
+  become: true
+  vars:
+    elasticsearch_version: "7.17.10"
+    elasticsearch_data_dir: "/opt/elasticsearch/data"
+
+  tasks:
+    - name: Check if Docker is already installed
+      command: docker --version
+      register: docker_check
+      ignore_errors: yes
+      changed_when: false
+
+    - name: Install Docker only if not present
+      apt:
+        name: docker.io
+        state: present
+        update_cache: yes
+      when: docker_check.rc != 0
+      ignore_errors: yes
+
+    - name: Install Docker Compose
+      apt:
+        name: docker-compose
+        state: present
+        update_cache: yes
+      ignore_errors: yes
+
+    - name: Ensure Docker is running
+      service:
+        name: docker
+        state: started
+        enabled: yes
+
+    - name: Add current user to docker group
+      user:
+        name: "{{ ansible_user }}"
+        groups: docker
+        append: yes
+
+    - name: Pull Elasticsearch image
+      command: docker pull elasticsearch:{{ elasticsearch_version }}
+      ignore_errors: yes  # Исправлено: убрал warn, добавил ignore_errors
+
+    - name: Create directories for Elasticsearch data
+      file:
+        path: "{{ elasticsearch_data_dir }}"
+        state: directory
+        mode: '0755'
+        owner: "{{ ansible_user }}"
+        group: docker
+
+    - name: Create Docker Compose file for Elasticsearch
+      copy:
+        content: |
+          version: '3.8'
+          services:
+            elasticsearch:
+              image: elasticsearch:{{ elasticsearch_version }}
+              container_name: elasticsearch
+              restart: unless-stopped
+              environment:
+                - discovery.type=single-node
+                - ES_JAVA_OPTS=-Xms512m -Xmx512m
+                - xpack.security.enabled=false
+              volumes:
+                - {{ elasticsearch_data_dir }}:/usr/share/elasticsearch/data
+              ports:
+                - "9200:9200"
+        dest: "/opt/elasticsearch/docker-compose.yml"
+        owner: "{{ ansible_user }}"
+        group: docker
+        mode: '0644'
+
+    - name: Start Elasticsearch container
+      command: docker-compose -f /opt/elasticsearch/docker-compose.yml up -d
+      args:
+        chdir: /opt/elasticsearch
+
+    - name: Wait for Elasticsearch to be ready
+      wait_for:
+        port: 9200
+        host: "127.0.0.1"
+        delay: 10
+        timeout: 180
+        state: started
+
+    - name: Check Elasticsearch container status
+      command: docker ps
+      register: elasticsearch_status
+      changed_when: false
+
+    - name: Display Elasticsearch status
+      debug:
+        var: elasticsearch_status.stdout
+
+    - name: Test Elasticsearch connection
+      command: curl -s http://localhost:9200/
+      register: elasticsearch_test
+      changed_when: false
+      ignore_errors: yes
+
+    - name: Display Elasticsearch test result
+      debug:
+        var: elasticsearch_test.stdout
+
+    - name: Display Elasticsearch access information
+      debug:
+        msg: |
+          Elasticsearch installation completed!
+          REST API: http://{{ ansible_host }}:9200/
+          Data directory: {{ elasticsearch_data_dir }}

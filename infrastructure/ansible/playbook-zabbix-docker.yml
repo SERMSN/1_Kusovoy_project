@@ -1,0 +1,231 @@
+# ansible/playbook-zabbix-docker.yml
+---
+- name: Install Zabbix Server via Docker
+  hosts: zabbix_server
+  become: true
+  vars:
+    zabbix_mysql_password: "zabbixpassword123"
+    zabbix_mysql_root_password: "rootpassword123"
+    zabbix_admin_password: "zabbixadmin123"
+    zabbix_version: "6.4.13"
+
+  tasks:
+    - name: Update apt cache
+      apt:
+        update_cache: yes
+
+    - name: Install required packages for Docker
+      apt:
+        name:
+          - docker.io
+          - docker-compose
+          - apt-transport-https
+          - ca-certificates
+          - curl
+          - gnupg
+          - lsb-release
+        state: present
+
+    - name: Ensure Docker is running
+      service:
+        name: docker
+        state: started
+        enabled: yes
+
+    - name: Add current user to docker group
+      user:
+        name: "{{ ansible_user }}"
+        groups: docker
+        append: yes
+
+    - name: Create directories for Zabbix data
+      file:
+        path: "{{ item }}"
+        state: directory
+        mode: '0755'
+        owner: "{{ ansible_user }}"
+        group: docker
+      loop:
+        - /opt/zabbix
+        - /opt/zabbix/mysql_data
+        - /opt/zabbix/zabbix_server_data
+        - /opt/zabbix/zabbix_agent_data
+        - /opt/zabbix/alertscripts
+        - /opt/zabbix/externalscripts
+        - /opt/zabbix/export
+
+    - name: Create Docker Compose file for Zabbix
+      copy:
+        content: |
+          version: '3.8'
+          services:
+            zabbix-mysql:
+              image: mysql:8.0
+              container_name: zabbix-mysql
+              restart: unless-stopped
+              environment:
+                MYSQL_DATABASE: zabbix
+                MYSQL_USER: zabbix
+                MYSQL_PASSWORD: {{ zabbix_mysql_password }}
+                MYSQL_ROOT_PASSWORD: {{ zabbix_mysql_root_password }}
+              volumes:
+                - /opt/zabbix/mysql_data:/var/lib/mysql
+              command:
+                - --character-set-server=utf8
+                - --collation-server=utf8_bin
+                - --default-authentication-plugin=mysql_native_password
+              healthcheck:
+                test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p{{ zabbix_mysql_root_password }}"]
+                interval: 30s
+                timeout: 10s
+                retries: 3
+
+            zabbix-server:
+              image: zabbix/zabbix-server-mysql:alpine-{{ zabbix_version }}
+              container_name: zabbix-server
+              restart: unless-stopped
+              environment:
+                DB_SERVER_HOST: zabbix-mysql
+                MYSQL_DATABASE: zabbix
+                MYSQL_USER: zabbix
+                MYSQL_PASSWORD: {{ zabbix_mysql_password }}
+                MYSQL_ROOT_PASSWORD: {{ zabbix_mysql_root_password }}
+              volumes:
+                - /opt/zabbix/zabbix_server_data:/var/lib/zabbix
+                - /opt/zabbix/alertscripts:/usr/lib/zabbix/alertscripts
+                - /opt/zabbix/externalscripts:/usr/lib/zabbix/externalscripts
+                - /opt/zabbix/export:/var/lib/zabbix/export
+              ports:
+                - "10051:10051"
+              depends_on:
+                zabbix-mysql:
+                  condition: service_healthy
+
+            zabbix-web:
+              image: zabbix/zabbix-web-nginx-mysql:alpine-{{ zabbix_version }}
+              container_name: zabbix-web
+              restart: unless-stopped
+              environment:
+                ZBX_SERVER_HOST: zabbix-server
+                DB_SERVER_HOST: zabbix-mysql
+                MYSQL_DATABASE: zabbix
+                MYSQL_USER: zabbix
+                MYSQL_PASSWORD: {{ zabbix_mysql_password }}
+                MYSQL_ROOT_PASSWORD: {{ zabbix_mysql_root_password }}
+                PHP_TZ: "Europe/Moscow"
+              ports:
+                - "80:8080"
+              depends_on:
+                - zabbix-mysql
+                - zabbix-server
+
+            zabbix-agent:
+              image: zabbix/zabbix-agent:alpine-{{ zabbix_version }}
+              container_name: zabbix-agent
+              restart: unless-stopped
+              environment:
+                ZBX_HOSTNAME: zabbix-server
+                ZBX_SERVER_HOST: zabbix-server
+              volumes:
+                - /opt/zabbix/zabbix_agent_data:/var/lib/zabbix
+                - /:/rootfs:ro
+                - /var/run:/var/run:ro
+                - /sys:/sys:ro
+                - /proc:/proc:ro
+              ports:
+                - "10050:10050"
+              privileged: true
+              depends_on:
+                - zabbix-server
+        dest: /opt/zabbix/docker-compose.yml
+        owner: "{{ ansible_user }}"
+        group: docker
+        mode: '0644'
+
+    - name: Check available Zabbix images
+      command: docker pull zabbix/zabbix-server-mysql:alpine-6.4.13
+      ignore_errors: yes
+      register: image_check
+      changed_when: false
+
+    - name: Display available tags
+      debug:
+        msg: "Available Zabbix tags: alpine-6.4.13, ubuntu-latest, 6.4, latest"
+
+    - name: Start Zabbix containers using docker compose
+      command: docker-compose -f /opt/zabbix/docker-compose.yml up -d
+      args:
+        chdir: /opt/zabbix
+      async: 180
+      poll: 0
+
+    - name: Wait for Zabbix web interface to be ready
+      wait_for:
+        port: 80
+        host: "127.0.0.1"
+        delay: 30
+        timeout: 300
+        state: started
+
+    - name: Check Zabbix containers status
+      command: docker ps -a
+      register: docker_ps
+      changed_when: false
+
+    - name: Display containers status
+      debug:
+        var: docker_ps.stdout
+
+    - name: Check container logs for errors
+      command: docker logs zabbix-mysql
+      register: mysql_logs
+      ignore_errors: yes
+      changed_when: false
+
+    - name: Display MySQL logs if any
+      debug:
+        var: mysql_logs.stdout
+      when: mysql_logs.stdout != ""
+
+    - name: Check Zabbix server logs
+      command: docker logs zabbix-server
+      register: zabbix_logs
+      ignore_errors: yes
+      changed_when: false
+
+    - name: Display Zabbix server logs if any
+      debug:
+        var: zabbix_logs.stdout
+      when: zabbix_logs.stdout != ""
+
+    - name: Display Zabbix access information
+      debug:
+        msg: |
+          Zabbix installation completed!
+          Web interface: http://{{ ansible_host }}/
+          Admin username: Admin
+          Admin password: {{ zabbix_admin_password }}
+          MySQL root password: {{ zabbix_mysql_root_password }}
+          Zabbix DB password: {{ zabbix_mysql_password }}
+
+          Agent connection: {{ ansible_host }}:10050
+          Server connection: {{ ansible_host }}:10051
+
+    - name: Get server IP address
+      shell: hostname -I | awk '{print $1}'
+      register: server_ip
+      changed_when: false
+
+    - name: Display final access info
+      debug:
+        msg: |
+          Zabbix is ready!
+          Access URL: http://{{ server_ip.stdout }}/ 
+          Username: Admin
+          Password: {{ zabbix_admin_password }}
+
+  handlers:
+    - name: Restart Zabbix containers
+      command: docker-compose -f /opt/zabbix/docker-compose.yml restart
+      args:
+        chdir: /opt/zabbix
